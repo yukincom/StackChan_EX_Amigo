@@ -15,6 +15,7 @@ LLM 呼び出しはロック外で行う。
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,247 @@ from services.weather_service import get_confirmed_weather_summary
 
 MEMORY_DIR = Path(config.MEMORY_DIR)
 ARCHIVE_DIR = Path(config.ARCHIVE_DIR)
+
+LLM_SUMMARY_PENDING_LINE = "- （会話ログあり・LLM起動時に要約予定）"
+NO_CONVERSATION_LINE = "- この日は会話なし"
+RETURN_HOME_KEYWORDS = (
+    "帰る",
+    "帰ります",
+    "帰った",
+    "帰宅",
+    "帰って",
+    "ただいま",
+    "今から帰",
+    "これから帰",
+    "遅い",
+    "遅く",
+    "着いた",
+)
+_NON_CONVERSATION_ASSISTANT_PREFIXES = (
+    "（camera trigger:",
+    "（ai camera",
+    "（vision失敗:",
+)
+
+_PENDING_LLM_SUMMARIES: dict[str, list[str]] = {}
+_PENDING_LOCK = threading.Lock()
+_SUMMARY_WORKER_LOCK = threading.Lock()
+_SUMMARY_WORKER_ACTIVE = False
+
+
+def _assistant_names() -> set[str]:
+    names = {name.strip() for name in str(config.ASSISTANT_NAME).split(",") if name.strip()}
+    if config.ASSISTANT_NAME:
+        names.add(str(config.ASSISTANT_NAME))
+    return names
+
+
+def _has_real_conversations(day_convos: list[str]) -> bool:
+    """スケジュール・LINE通知・内部マーカー等を除く実会話があるか判定する。"""
+    assistant_names = _assistant_names()
+    for block in day_convos:
+        for line in block.splitlines():
+            if not line.startswith("- ") or ": " not in line:
+                continue
+            role, text = line[2:].split(": ", 1)
+            role = role.strip()
+            text = text.strip()
+            if not text:
+                continue
+            if role in assistant_names and not text.startswith(_NON_CONVERSATION_ASSISTANT_PREFIXES):
+                return True
+    return False
+
+
+def _extract_return_home_events(day_convos: list[str]) -> list[str]:
+    """LINE通知などから帰宅・遅帰り連絡の時刻と内容をコードで抽出する。"""
+    events: list[str] = []
+    seen: set[str] = set()
+
+    for block in day_convos:
+        lines = block.splitlines()
+        if not lines:
+            continue
+        ts_match = re.match(r"### \d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2})", lines[0].strip())
+        hhmm = ts_match.group(1) if ts_match else ""
+
+        for raw_line in lines[1:]:
+            line = unmask_names(raw_line).strip()
+            if not line.startswith("- [LINE通知] ") or ": " not in line:
+                continue
+            role_part, message = line[2:].split(": ", 1)
+            sender = role_part.removeprefix("[LINE通知]").strip()
+            msg = message.strip()
+            if not msg or not any(kw in msg for kw in RETURN_HOME_KEYWORDS):
+                continue
+            prefix = f"- {hhmm} " if hhmm else "- "
+            who = f"{sender}帰宅連絡" if sender else "帰宅連絡"
+            entry = f"{prefix}{who}（{msg}）"
+            if entry not in seen:
+                seen.add(entry)
+                events.append(entry)
+
+    return events
+
+
+def _build_code_summary(date: str, day_convos: list[str], *, llm_pending: bool = False) -> str:
+    """LLMを使わずに、帰宅連絡と会話有無だけの軽量要約を組み立てる。"""
+    lines = _extract_return_home_events(day_convos)
+    if llm_pending:
+        lines.append(LLM_SUMMARY_PENDING_LINE)
+    elif not lines:
+        lines.append(NO_CONVERSATION_LINE)
+    return "\n".join(lines)
+
+
+def _enqueue_pending_llm_summary(date: str, day_convos: list[str]) -> None:
+    with _PENDING_LOCK:
+        _PENDING_LLM_SUMMARIES[date] = list(day_convos)
+
+
+def has_pending_llm_summaries() -> bool:
+    with _PENDING_LOCK:
+        return bool(_PENDING_LLM_SUMMARIES)
+
+
+def _restore_pending_llm_summaries_from_today(content: str) -> None:
+    """前回の起動時に保留マークだけ書かれた日付があればアーカイブから復元する。"""
+    summary_section = re.search(
+        r"## 📅 過去の要約\n(.*?)(?=\n## |\Z)",
+        content,
+        re.DOTALL,
+    )
+    if not summary_section:
+        return
+
+    blocks = re.findall(
+        r"(### (\d{4}-\d{2}-\d{2})\n.*?)(?=\n### |\Z)",
+        summary_section.group(1),
+        re.DOTALL,
+    )
+    archive_dir = Path(config.ARCHIVE_DIR)
+    for block_text, date_str in blocks:
+        if LLM_SUMMARY_PENDING_LINE not in block_text:
+            continue
+        with _PENDING_LOCK:
+            already_queued = date_str in _PENDING_LLM_SUMMARIES
+        if already_queued:
+            continue
+        archive_path = archive_dir / f"{date_str}.md"
+        if not archive_path.is_file():
+            continue
+        try:
+            archive_text = archive_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        day_convos = _extract_day_conversations(archive_text, date_str)
+        if day_convos and _has_real_conversations(day_convos):
+            _enqueue_pending_llm_summary(date_str, day_convos)
+
+
+def _replace_summary_in_md(content: str, date: str, new_summary: str) -> str:
+    """## 📅 過去の要約 内の指定日ブロックの要約本文だけを更新する（天気行は保持）。"""
+    summary_section = re.search(
+        r"(## 📅 過去の要約\n)(.*?)(?=\n## |\Z)",
+        content,
+        re.DOTALL,
+    )
+    if not summary_section:
+        return content
+
+    section_header = summary_section.group(1)
+    section_body = summary_section.group(2)
+    block_pattern = re.compile(
+        rf"(### {re.escape(date)}\n)(.*?)(?=\n### |\Z)",
+        re.DOTALL,
+    )
+    match = block_pattern.search(section_body)
+    if not match:
+        return content
+
+    existing_lines = match.group(2).splitlines()
+    preserved_header_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("- "):
+            break
+        preserved_header_lines.append(line)
+
+    replacement_parts = [match.group(1).rstrip("\n")]
+    replacement_parts.extend(preserved_header_lines)
+    replacement_parts.append(new_summary.strip())
+    replacement_block = "\n".join(replacement_parts) + "\n"
+
+    updated_body = (
+        section_body[:match.start()]
+        + replacement_block
+        + section_body[match.end():]
+    )
+    new_content = (
+        content[:summary_section.start()]
+        + section_header
+        + updated_body
+        + content[summary_section.end():]
+    )
+    return re.sub(r"\n{3,}", "\n\n", new_content)
+
+
+def _merge_return_home_events_with_summary(day_convos: list[str], llm_summary: str) -> str:
+    events = _extract_return_home_events(day_convos)
+    if not events:
+        return llm_summary
+    extra = [event for event in events if event not in llm_summary]
+    if not extra:
+        return llm_summary
+    return "\n".join([*extra, llm_summary])
+
+
+def process_pending_llm_summaries() -> int:
+    """保留中の会話要約をLLMで生成し、today.md の該当箇所を差し替える。"""
+    with _PENDING_LOCK:
+        items = sorted(_PENDING_LLM_SUMMARIES.items())
+
+    completed = 0
+    for date, day_convos in items:
+        summary = _generate_summary(date, day_convos)
+        if not summary or summary.startswith(f"- {date} の会話（要約失敗）"):
+            continue
+        merged_summary = _merge_return_home_events_with_summary(day_convos, summary)
+        update_today(lambda full_content: _replace_summary_in_md(full_content, date, merged_summary))
+        with _PENDING_LOCK:
+            _PENDING_LLM_SUMMARIES.pop(date, None)
+        completed += 1
+        print(f"[BATCH] 遅延LLM要約を反映しました: {date}")
+    return completed
+
+
+def trigger_pending_llm_summaries_async() -> bool:
+    """保留中の要約があればバックグラウンドで1本だけ処理を起動する。"""
+    global _SUMMARY_WORKER_ACTIVE
+    if not has_pending_llm_summaries():
+        return False
+
+    with _SUMMARY_WORKER_LOCK:
+        if _SUMMARY_WORKER_ACTIVE or not has_pending_llm_summaries():
+            return False
+        _SUMMARY_WORKER_ACTIVE = True
+
+    def _worker() -> None:
+        global _SUMMARY_WORKER_ACTIVE
+        try:
+            process_pending_llm_summaries()
+        except Exception as exc:
+            print(f"[BATCH] 遅延LLM要約エラー: {exc}")
+        finally:
+            with _SUMMARY_WORKER_LOCK:
+                _SUMMARY_WORKER_ACTIVE = False
+
+    threading.Thread(
+        target=_worker,
+        daemon=True,
+        name="batch-lazy-llm-summary",
+    ).start()
+    return True
 
 
 def _completion_path(date: str) -> Path:
@@ -107,6 +349,8 @@ def run_if_needed():
         print(f"[BATCH] {target_date} 分を処理中...")
         _process_speaker(target_date, day_convos)
 
+    _restore_pending_llm_summaries_from_today(read_today())
+
 
 def _extract_day_conversations(content, date):
     """指定日の会話ブロックを抽出"""
@@ -144,10 +388,11 @@ def _process_speaker(date, day_convos, *, operation_id=None):
         atomic_write_text(archive_path, archive_content)
         print(f"[BATCH] アーカイブ保存: {archive_path}")
 
-        # 3. AIで要約生成（重いのでロック外）
-        summary = _generate_summary(date, day_convos)
+        # 3. 起動時はコードで日付・天気・帰宅連絡だけを抽出（実会話がある日のみLLM起動後に要約）
+        has_convo = _has_real_conversations(day_convos)
+        summary = _build_code_summary(date, day_convos, llm_pending=has_convo)
         weather_summary = get_confirmed_weather_summary(date)
-        print(f"[BATCH] 要約生成完了:\n{summary}")
+        print(f"[BATCH] コード要約生成完了 (llm_pending={has_convo}):\n{summary}")
 
         # 4. today.md を更新（再読込 + 置換 + 古い要約アーカイブをロック内）
         def mutator(full_content: str) -> str:
@@ -158,6 +403,8 @@ def _process_speaker(date, day_convos, *, operation_id=None):
             return _archive_old_summaries_content(new_content)
 
         update_today(mutator)
+        if has_convo:
+            _enqueue_pending_llm_summary(date, day_convos)
         print("[BATCH] today.md を更新しました")
 
         completion = {

@@ -21,6 +21,7 @@ VOICEVOX_SPEAKER_KOMA_ID = int(os.getenv("VOICEVOX_SPEAKER_KOMA_ID", "13"))
 _READING_MAP_PATH = _BASE / "json" / "reading_map.json"
 _reading_map_cache: dict[str, str] = {}
 _reading_map_mtime_ns: int | None = None
+_HTTP_SESSION = requests.Session()
 
 
 def _load_reading_map() -> dict[str, str]:
@@ -67,7 +68,7 @@ def generate_voicevox_wav(text: str, speaker_id: int | None = None) -> bytes | N
     sid = speaker_id if speaker_id is not None else VOICEVOX_SPEAKER_ID
 
     print(f"[1/2] audio_query生成中... speaker={sid}")
-    query_response = requests.post(
+    query_response = _HTTP_SESSION.post(
         f"{VOICEVOX_URL}/audio_query",
         params={"text": text, "speaker": sid},
         timeout=10,
@@ -77,7 +78,7 @@ def generate_voicevox_wav(text: str, speaker_id: int | None = None) -> bytes | N
     print(f"  outputSamplingRate: {audio_query.get('outputSamplingRate')} Hz")
 
     print("[2/2] WAV合成中...")
-    synthesis_response = requests.post(
+    synthesis_response = _HTTP_SESSION.post(
         f"{VOICEVOX_URL}/synthesis",
         params={"speaker": sid},
         json=audio_query,

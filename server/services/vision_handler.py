@@ -10,6 +10,7 @@ import json
 import shutil
 
 from config import config
+import services.vlm_service as _vlm_service
 from services.vlm_service import analyze_image
 from services.voice_service import generate_voice_mixed, push_to_m5stack
 from ai_handler import get_ai_response
@@ -167,6 +168,17 @@ def handle_vision_upload(
 
         # ── VLM 画像解析 ────────────────────────────
         vlm_desc = analyze_image(str(tmp_path), transcript)
+
+        # ローカルMLXと併用する場合はVLMを即解放してピークメモリを抑える
+        unload_after = str(getattr(config, "VLM_UNLOAD_AFTER_VISION", "") or "").strip().lower()
+        should_unload_vlm = (
+            unload_after in {"1", "true", "yes", "on"}
+            or (not unload_after and getattr(config, "AI_PROVIDER", "") == "mlx")
+        )
+        if should_unload_vlm:
+            unload_fn = getattr(_vlm_service, "unload_vlm_model", None)
+            if callable(unload_fn):
+                unload_fn()
 
         if not vlm_desc:
             logger.warning("[VISION] VLM analysis failed")

@@ -174,12 +174,28 @@ def vlm_status() -> dict:
     }
 
 
+def _unload_loaded_mlx_llm_if_needed() -> None:
+    """VLMロード前に、ローカルMLXテキストモデルが載っていれば解放してメモリを空ける。"""
+    llm_mod = sys.modules.get("llm_client")
+    if llm_mod is None:
+        return
+    if getattr(llm_mod, "_mlx_model", None) is None:
+        return
+    unload_fn = getattr(llm_mod, "unload_mlx_model", None)
+    if callable(unload_fn):
+        try:
+            unload_fn()
+        except Exception:
+            logger.debug("[VLM] unload_mlx_model skipped", exc_info=True)
+
+
 def _ensure_loaded() -> bool:
     """モデルをロード（スレッドセーフ）。成功後は config もキャッシュ。"""
     global _model, _processor, _model_config, _last_error
     if _model is not None and _processor is not None and _model_config is not None:
         return True
 
+    _unload_loaded_mlx_llm_if_needed()
     with _load_lock:
         if _model is not None and _processor is not None and _model_config is not None:
             return True

@@ -12,6 +12,34 @@ MASTER_MASK_LABEL = "[マスター]"
 OTHER_LABEL = "その他"
 _FULLWIDTH_DIGITS = str.maketrans("0123456789", "０１２３４５６７８９")
 
+_member_cache_key: tuple[str, int, int, int] | None = None
+_member_cache_data: dict | None = None
+_mask_cache_key: tuple[str, int, int, int] | None = None
+_mask_cache_items: tuple[tuple[str, str], ...] = ()
+_unmask_cache_key: tuple[str, int, int, int] | None = None
+_unmask_cache_items: tuple[tuple[str, str], ...] = ()
+
+
+def clear_member_cache() -> None:
+    """メンバー情報・マスク置換テーブルのキャッシュをクリアする。"""
+    global _member_cache_key, _member_cache_data
+    global _mask_cache_key, _mask_cache_items
+    global _unmask_cache_key, _unmask_cache_items
+    _member_cache_key = None
+    _member_cache_data = None
+    _mask_cache_key = None
+    _mask_cache_items = ()
+    _unmask_cache_key = None
+    _unmask_cache_items = ()
+
+
+def _current_member_stat_key() -> tuple[str, int, int, int] | None:
+    try:
+        st = _MEMBER_JSON_PATH.stat()
+    except OSError:
+        return None
+    return (str(_MEMBER_JSON_PATH), st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
 
 def _default_master() -> dict:
     return {
@@ -46,10 +74,18 @@ def _normalize_data(data: dict | None) -> dict:
 
 
 def load_member_data() -> dict:
-    if not _MEMBER_JSON_PATH.exists():
+    global _member_cache_key, _member_cache_data
+    key = _current_member_stat_key()
+    if key is None:
+        clear_member_cache()
         return {"master": _default_master(), "family": [], "friends": []}
+    if _member_cache_key == key and _member_cache_data is not None:
+        return _member_cache_data
     with open(_MEMBER_JSON_PATH, "r", encoding="utf-8") as f:
-        return _normalize_data(json.load(f))
+        data = _normalize_data(json.load(f))
+    _member_cache_key = key
+    _member_cache_data = data
+    return data
 
 
 def get_primary_name(member: dict) -> str:
@@ -215,31 +251,78 @@ def has_discord_users() -> bool:
     return False
 
 
-def _to_hira(s: str) -> str:
+def to_hira(s: str) -> str:
+    """カタカナをひらがなへ正規化する。"""
     return ''.join(
         chr(ord(c) - 0x60) if 'ァ' <= c <= 'ン' else c
         for c in s
     )
 
 
-def mask_names(text: str, data: dict | None = None) -> str:
-    """家族・マスターの名前をラベルに置換（アシスタント名は対象外）"""
+def _to_hira(s: str) -> str:
+    return to_hira(s)
+
+
+def _sorted_mask_items(data: dict) -> tuple[tuple[str, str], ...]:
     replacements = {}
     for name, label in get_mask_replacements(data).items():
         replacements[name] = label
-        replacements[_to_hira(name)] = label
+        replacements[to_hira(name)] = label
 
     # 助詞や敬称が後続しても確実に隠すため、境界判定よりも長い名前から順に
     # 文字列置換する。アシスタント名は replacement 対象に含めない。
-    for name in sorted({n for n in replacements if n}, key=len, reverse=True):
-        text = text.replace(name, replacements[name])
+    return tuple(
+        (name, replacements[name])
+        for name in sorted({n for n in replacements if n}, key=len, reverse=True)
+    )
+
+
+def _sorted_unmask_items(data: dict) -> tuple[tuple[str, str], ...]:
+    replacements = get_unmask_replacements(data)
+    return tuple(
+        (label, replacements[label])
+        for label in sorted({label for label in replacements if label}, key=len, reverse=True)
+    )
+
+
+def mask_names(text: str, data: dict | None = None) -> str:
+    """家族・マスターの名前をラベルに置換（アシスタント名は対象外）"""
+    global _mask_cache_key, _mask_cache_items
+    if data is None:
+        loaded = load_member_data()
+        key = _member_cache_key
+        if key is not None and _mask_cache_key == key:
+            items = _mask_cache_items
+        else:
+            items = _sorted_mask_items(loaded)
+            if key is not None:
+                _mask_cache_key = key
+                _mask_cache_items = items
+    else:
+        items = _sorted_mask_items(data)
+
+    for name, label in items:
+        text = text.replace(name, label)
     return text
 
 
 def unmask_names(text: str, data: dict | None = None) -> str:
     """ラベルを元の名前に戻す"""
+    global _unmask_cache_key, _unmask_cache_items
     text = re.sub(r"\[/?section\]", "", text, flags=re.IGNORECASE)
-    replacements = get_unmask_replacements(data)
-    for label in sorted({label for label in replacements if label}, key=len, reverse=True):
-        text = text.replace(label, replacements[label])
+    if data is None:
+        loaded = load_member_data()
+        key = _member_cache_key
+        if key is not None and _unmask_cache_key == key:
+            items = _unmask_cache_items
+        else:
+            items = _sorted_unmask_items(loaded)
+            if key is not None:
+                _unmask_cache_key = key
+                _unmask_cache_items = items
+    else:
+        items = _sorted_unmask_items(data)
+
+    for label, name in items:
+        text = text.replace(label, name)
     return text

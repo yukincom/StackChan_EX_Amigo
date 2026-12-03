@@ -9,6 +9,7 @@ from member_loader import (
     get_speaker_mask_label_map,
     load_member_data,
     mask_names,
+    to_hira,
     unmask_names,
 )
 import llm_client
@@ -58,13 +59,6 @@ def is_english_mode() -> bool:
     return _english_mode["active"]
 
 
-def _to_hira(s: str) -> str:
-    return ''.join(
-        chr(ord(c) - 0x60) if 'ァ' <= c <= 'ン' else c
-        for c in s
-    )
-
-
 def _assistant_aliases() -> list[str]:
     return [name.strip() for name in str(config.ASSISTANT_NAME).split(",") if name.strip()]
 
@@ -84,7 +78,7 @@ def _mask_prompt_text(text: str, mask_assistant_name: bool = False) -> str:
     replacements = {}
     for name in _assistant_aliases():
         replacements[name] = SEARCH_ASSISTANT_MASK_LABEL
-        replacements[_to_hira(name)] = SEARCH_ASSISTANT_MASK_LABEL
+        replacements[to_hira(name)] = SEARCH_ASSISTANT_MASK_LABEL
 
     for name in sorted({n for n in replacements if n}, key=len, reverse=True):
         masked = masked.replace(name, replacements[name])
@@ -166,27 +160,17 @@ def get_ai_response(user_text, context, speaker, mode="normal"):
         for i, _member in enumerate(members.get("family", []), 1)
     )
 
-    prompt = f"""
-    あなたの名前は「{assistant_name_for_prompt}」。{persona_text} {assistant_persona_text}
+    system_prompt = f"""あなたの名前は「{assistant_name_for_prompt}」。{persona_text} {assistant_persona_text}
 
 # 家族構成
-{family_text} 
-
-# 最近の会話
-{recent_text if recent_text else '今日はまだ会話していない'} 
-
-# ゲーム進行状況
-{game_text if game_text else 'ゲーム情報なし'}
+{family_text}
 
 # マスターについての注釈
-{notes_text} 
-
-現在時刻: {datetime.now().strftime('%Y年%m月%d日 %H:%M')}
-話者: {speaker}
+{notes_text}
 
 会話のルール:
 {mode_rule}
-- {sentence_rule} 
+- {sentence_rule}
 - {speaker_rule}
 - {MASTER_MASK_LABEL}のことは「{MASTER_MASK_LABEL}」と、そのまま呼んでください。
 - {MASTER_MASK_LABEL}や家族ラベルを、[section]...[/section] のようなタグやマークアップで囲まないでください。
@@ -213,19 +197,40 @@ def get_ai_response(user_text, context, speaker, mode="normal"):
   - user: 「同じものかな？」 -> {config.AI_VISION_TRANSIENT_MARKER}
   - user: 「これって何に使うの？」 -> {config.AI_VISION_TRANSIENT_MARKER}
   - user: 「今なにが見えてる？」 -> {config.AI_VISION_TRANSIENT_MARKER}
-  - user: 「今何時？」 -> 通常の会話文で返答
+  - user: 「今何時？」 -> 通常の会話文で返答""".strip()
 
-ユーザー: {masked_text} 
-アシスタント: """
+    user_prompt = f"""# 最近の会話
+{recent_text if recent_text else '今日はまだ会話していない'}
+
+# ゲーム進行状況
+{game_text if game_text else 'ゲーム情報なし'}
+
+現在時刻: {datetime.now().strftime('%Y年%m月%d日 %H:%M')}
+話者: {speaker}
+
+ユーザー: {masked_text}
+アシスタント:"""
+
+    max_tokens = (
+        getattr(config, "AI_SEARCH_MAX_OUTPUT_TOKENS", config.AI_MAX_OUTPUT_TOKENS)
+        if search_mode
+        else getattr(config, "AI_CHAT_MAX_OUTPUT_TOKENS", config.AI_MAX_OUTPUT_TOKENS)
+    )
     try:
         if search_mode:
             raw = llm_client.call_search(
-                prompt,
+                user_prompt,
                 query=masked_text,
                 recent_conversations=masked_recent_conversations,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
             )
         else:
-            raw = llm_client.call(prompt)
+            raw = llm_client.call(
+                user_prompt,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+            )
         ai_text = unmask_names(raw)
         if search_mode:
             ai_text = ai_text.replace(SEARCH_ASSISTANT_MASK_LABEL, _primary_assistant_name())

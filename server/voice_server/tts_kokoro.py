@@ -20,6 +20,7 @@ KOKORO_SAMPLE_RATE = 24000
 
 _kokoro_pipeline = None
 _kokoro_lock = threading.Lock()
+_kokoro_infer_lock = threading.Lock()
 
 
 def _get_kokoro():
@@ -42,9 +43,10 @@ def preload_kokoro() -> bool:
 def unload_kokoro() -> bool:
     """日本語モード復帰時にKokoroパイプラインを解放する。"""
     global _kokoro_pipeline
-    with _kokoro_lock:
-        was_loaded = _kokoro_pipeline is not None
-        _kokoro_pipeline = None
+    with _kokoro_infer_lock:
+        with _kokoro_lock:
+            was_loaded = _kokoro_pipeline is not None
+            _kokoro_pipeline = None
     if was_loaded:
         gc.collect()
         torch = sys.modules.get("torch")
@@ -62,10 +64,11 @@ def kokoro_tts(text: str, voice: str | None = None) -> bytes | None:
     """Kokoroで英語テキストをWAVバイト列に変換"""
     if voice is None:
         voice = KOKORO_VOICE_ENGLISH
-    pipeline = _get_kokoro()
-    chunks = []
-    for _, _, audio in pipeline(text, voice=voice):
-        chunks.append(audio)
+    with _kokoro_infer_lock:
+        pipeline = _get_kokoro()
+        chunks = []
+        for _, _, audio in pipeline(text, voice=voice):
+            chunks.append(audio)
     if not chunks:
         return None
     audio_data = np.concatenate(chunks)

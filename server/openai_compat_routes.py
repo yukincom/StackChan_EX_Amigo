@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -16,6 +15,7 @@ from flask import Blueprint, Response, jsonify, request
 from config import config
 from member_loader import MASTER_MASK_LABEL, mask_names
 from memory_manager import RobotMemory
+from path_safety import resolve_under, safe_voice_id
 from services.chat_service import (
     process_chat,
     resolve_speaker_context,
@@ -42,6 +42,45 @@ openai_bp = Blueprint("openai", __name__)
 # push 再生用 proxy の最大ダウンロードサイズ（WAV）
 _PROXY_MAX_BYTES = 8 * 1024 * 1024
 _PROXY_ALLOWED_PATH_PREFIXES = ("/voice/", "/song/")
+_AUDIO_HTTP_SESSION = req.Session()
+_FFMPEG_PATH: str | None = None
+
+
+def _resolve_ffmpeg() -> str | None:
+    global _FFMPEG_PATH
+    if _FFMPEG_PATH and Path(_FFMPEG_PATH).exists():
+        return _FFMPEG_PATH
+    found = shutil.which("ffmpeg")
+    if found:
+        _FFMPEG_PATH = found
+    return found
+
+
+def _read_local_voice_wav(source_url: str) -> bytes | None:
+    """ローカルの voice_store に該当WAVが存在すればHTTPを挟まず直接読む。"""
+    try:
+        parsed = urlparse((source_url or "").strip())
+    except Exception:
+        return None
+    path = parsed.path or ""
+    if not path.startswith("/voice/"):
+        return None
+    raw_id = path[len("/voice/"):]
+    vid = safe_voice_id(raw_id)
+    if not vid or vid.startswith("cache_"):
+        return None
+    storage_dir = getattr(config, "VOICE_STORAGE_DIR", "")
+    if not storage_dir:
+        return None
+    try:
+        wav_path = resolve_under(storage_dir, f"{vid}.wav")
+        if not wav_path.is_file():
+            return None
+        if wav_path.stat().st_size > _PROXY_MAX_BYTES:
+            return None
+        return wav_path.read_bytes()
+    except Exception:
+        return None
 
 
 def _proxy_allowed_netlocs() -> set[tuple[str, int]]:
@@ -168,44 +207,35 @@ def _build_v2_device_action(result: dict, transcript: str) -> dict | None:
 
 
 def _wav_to_mp3(wav_data: bytes) -> bytes | None:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _resolve_ffmpeg()
     if not ffmpeg:
         return None
 
-    src_path = dst_path = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as src:
-            src.write(wav_data)
-            src_path = Path(src.name)
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as dst:
-            dst_path = Path(dst.name)
-
-        subprocess.run(
+        completed = subprocess.run(
             [
                 ffmpeg,
-                "-y",
                 "-loglevel",
                 "error",
                 "-i",
-                str(src_path),
+                "pipe:0",
                 "-vn",
                 "-acodec",
                 "libmp3lame",
                 "-b:a",
                 "128k",
-                str(dst_path),
+                "-f",
+                "mp3",
+                "pipe:1",
             ],
+            input=wav_data,
             check=True,
             capture_output=True,
         )
-        return dst_path.read_bytes()
+        return completed.stdout
     except Exception as exc:
         print(f"[OpenAICompat] mp3 conversion failed: {exc}")
         return None
-    finally:
-        for path in (src_path, dst_path):
-            if path and path.exists():
-                path.unlink()
 
 
 @openai_bp.route("/v1/models", methods=["GET"])
@@ -241,37 +271,39 @@ def audio_proxy_mp3():
                 }
             }), 400
 
-        # stream + size cap（SSRF 後の大容量 DoS も抑制）
-        with req.get(src, timeout=15, stream=True) as wav_response:
-            wav_response.raise_for_status()
-            content_length = wav_response.headers.get("Content-Length")
-            if content_length is not None:
-                try:
-                    if int(content_length) > _PROXY_MAX_BYTES:
+        wav_bytes = _read_local_voice_wav(src)
+        if wav_bytes is None:
+            # stream + size cap（SSRF 後の大容量 DoS も抑制）
+            with _AUDIO_HTTP_SESSION.get(src, timeout=15, stream=True) as wav_response:
+                wav_response.raise_for_status()
+                content_length = wav_response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > _PROXY_MAX_BYTES:
+                            return jsonify({
+                                "error": {
+                                    "message": "audio too large",
+                                    "type": "invalid_request_error",
+                                }
+                            }), 400
+                    except ValueError:
+                        pass
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in wav_response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _PROXY_MAX_BYTES:
                         return jsonify({
                             "error": {
                                 "message": "audio too large",
                                 "type": "invalid_request_error",
                             }
                         }), 400
-                except ValueError:
-                    pass
-
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in wav_response.iter_content(chunk_size=64 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > _PROXY_MAX_BYTES:
-                    return jsonify({
-                        "error": {
-                            "message": "audio too large",
-                            "type": "invalid_request_error",
-                        }
-                    }), 400
-                chunks.append(chunk)
-            wav_bytes = b"".join(chunks)
+                    chunks.append(chunk)
+                wav_bytes = b"".join(chunks)
 
         mp3_data = _wav_to_mp3(wav_bytes)
         if not mp3_data:
@@ -536,7 +568,9 @@ def text_to_speech():
         if not result:
             return jsonify({"error": {"message": "TTS failed", "type": "server_error"}}), 500
 
-        wav_data = req.get(result["source_url"], timeout=10).content
+        wav_data = _read_local_voice_wav(result["source_url"])
+        if wav_data is None:
+            wav_data = _AUDIO_HTTP_SESSION.get(result["source_url"], timeout=10).content
 
         if response_format in {"wav", "pcm"}:
             return Response(wav_data, mimetype="audio/wav")

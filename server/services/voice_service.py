@@ -20,6 +20,7 @@ _VOICE_DELIVERY_LOCK = threading.Lock()
 _VOICE_DELIVERY_QUEUED: set[str] = set()
 _VOICE_DELIVERY_WORKER_STARTED = False
 _VOICE_DELIVERY_WORKER: threading.Thread | None = None
+_VOICE_SERVER_SESSION = requests.Session()
 
 
 def _action_correlation_fields(
@@ -92,7 +93,7 @@ def generate_voice(text, **kwargs):
         if "speaker_id" in kwargs:
             payload["speaker_id"] = kwargs["speaker_id"]
 
-        response = requests.post(
+        response = _VOICE_SERVER_SESSION.post(
             f"{config.VOICE_SERVER_URL}/generate",
             json=payload,
             timeout=config.VOICE_REQUEST_TIMEOUT,
@@ -146,7 +147,7 @@ def generate_voice_mixed(text, speaker_id=None, voice=None):
         if voice is not None:
             payload["voice"] = voice
 
-        response = requests.post(
+        response = _VOICE_SERVER_SESSION.post(
             f"{config.VOICE_SERVER_URL}/generate_mixed",
             json=payload,
             timeout=config.VOICE_REQUEST_TIMEOUT,
@@ -395,7 +396,7 @@ def warmup_stack_startup_message() -> None:
     def _worker():
         try:
             text = "サーバーが起動したよ！"
-            voice_result = generate_voice_mixed(text, speaker_id=config.VOICEVOX_SPEAKER_ID)
+            voice_result = generate_voice(text, speaker_id=config.VOICEVOX_SPEAKER_ID)
             if not voice_result or not voice_result.get("source_url"):
                 print("[WARMUP] voice generation skipped")
                 return
@@ -412,7 +413,7 @@ def warmup_stack_startup_message() -> None:
 def cleanup_old_voice_files(max_age_seconds=3600, keep_latest=True):
     """古い音声ファイルを削除する"""
     try:
-        response = requests.post(
+        response = _VOICE_SERVER_SESSION.post(
             f"{config.VOICE_SERVER_URL}/cleanup",
             json={"max_age_seconds": max_age_seconds, "keep_latest": keep_latest},
             timeout=config.VOICE_REQUEST_TIMEOUT,

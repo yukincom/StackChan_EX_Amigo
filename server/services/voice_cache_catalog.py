@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 import requests
@@ -16,6 +15,9 @@ from path_safety import resolve_under, safe_id
 
 CATALOG_PATH = Path(config.JSON_DIR) / "voice_cache_catalog.json"
 EXAMPLE_CATALOG_PATH = Path(__file__).resolve().parent.parent / "json_example" / "voice_cache_catalog.json"
+
+_catalog_cache_key: tuple[str, int, int] | None = None
+_catalog_cache_data: dict | None = None
 
 def _empty_catalog() -> dict:
     return {"pc_cache": [], "stack_sd": []}
@@ -35,25 +37,44 @@ def _normalize_catalog(data) -> dict:
     }
 
 
+def _catalog_stat_key() -> tuple[str, int, int] | None:
+    try:
+        st = CATALOG_PATH.stat()
+    except OSError:
+        return None
+    return (str(CATALOG_PATH), st.st_mtime_ns, st.st_size)
+
+
 def load_catalog() -> dict:
-    if CATALOG_PATH.exists():
-        return _normalize_catalog(json.loads(CATALOG_PATH.read_text(encoding="utf-8")))
+    global _catalog_cache_key, _catalog_cache_data
+    key = _catalog_stat_key()
+    if key is not None:
+        if _catalog_cache_key == key and _catalog_cache_data is not None:
+            return _catalog_cache_data
+        catalog = _normalize_catalog(json.loads(CATALOG_PATH.read_text(encoding="utf-8")))
+        _catalog_cache_key = key
+        _catalog_cache_data = catalog
+        return catalog
 
     if EXAMPLE_CATALOG_PATH.exists():
         catalog = _normalize_catalog(json.loads(EXAMPLE_CATALOG_PATH.read_text(encoding="utf-8")))
-        save_catalog(catalog)
-        return catalog
+        return save_catalog(catalog)
 
+    _catalog_cache_key = None
+    _catalog_cache_data = None
     return _empty_catalog()
 
 
 def save_catalog(data: dict) -> dict:
+    global _catalog_cache_key, _catalog_cache_data
     catalog = _normalize_catalog(data)
     CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         CATALOG_PATH,
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
     )
+    _catalog_cache_key = _catalog_stat_key()
+    _catalog_cache_data = catalog
     return catalog
 
 
@@ -89,37 +110,27 @@ def _wav_to_mp3_bytes(wav_data: bytes) -> bytes:
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found")
 
-    src_path = dst_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as src:
-            src.write(wav_data)
-            src_path = Path(src.name)
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as dst:
-            dst_path = Path(dst.name)
-
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(src_path),
-                "-vn",
-                "-acodec",
-                "libmp3lame",
-                "-b:a",
-                "128k",
-                str(dst_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-        return dst_path.read_bytes()
-    finally:
-        for path in (src_path, dst_path):
-            if path and path.exists():
-                path.unlink()
+    completed = subprocess.run(
+        [
+            ffmpeg,
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ],
+        input=wav_data,
+        check=True,
+        capture_output=True,
+    )
+    return completed.stdout
 
 
 def _generate_source_url(text: str) -> str:

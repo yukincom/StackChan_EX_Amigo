@@ -5,6 +5,7 @@ from security_runtime import require_secure_environment
 
 require_secure_environment()
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import threading
@@ -190,12 +191,24 @@ def generate_mixed():
             wav_data = generate_voicevox_wav(clipped, speaker_id)
         else:
             print(f"[MIXED] 日英混合 {len(segments)}セグメント")
-            wav_parts = []
             for lang, seg in segments:
                 print(f"  [{lang}] {seg[:40]}")
-                wav = generate_voicevox_wav(seg, speaker_id) if lang == 'ja' else kokoro_tts(seg, voice=voice)
-                if wav:
-                    wav_parts.append(wav)
+            if len(segments) > 1:
+                def _synth_segment(item: tuple[str, str]) -> bytes | None:
+                    lang, seg = item
+                    return (
+                        generate_voicevox_wav(seg, speaker_id)
+                        if lang == "ja"
+                        else kokoro_tts(seg, voice=voice)
+                    )
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [executor.submit(_synth_segment, item) for item in segments]
+                    wav_parts = [wav for wav in (f.result() for f in futures) if wav]
+            else:
+                lang, seg = segments[0]
+                wav = generate_voicevox_wav(seg, speaker_id) if lang == "ja" else kokoro_tts(seg, voice=voice)
+                wav_parts = [wav] if wav else []
             if not wav_parts:
                 return jsonify({"success": False, "error": "All synthesis failed"}), 500
             wav_data = concat_wav_bytes(wav_parts)

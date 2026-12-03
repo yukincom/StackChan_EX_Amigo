@@ -30,7 +30,7 @@ from services.conversation_event_service import (
 )
 from services.discord_service import _init_last_message_id
 from services.scheduler_service import line_delivery_configured, setup_scheduler, stop_scheduler
-from services.batch_service import run_if_needed
+from services.batch_service import run_if_needed, trigger_pending_llm_summaries_async
 from services.speech_service import speech_service
 from services.voice_service import (
     ensure_voice_delivery_worker,
@@ -42,6 +42,7 @@ from admin_routes import admin_bp
 from openai_compat_routes import openai_bp
 from observability import emit_trace, install_flask_tracing, trace_context
 from operation_journal import JournalError, get_operation_journal
+import llm_client
 
 _RUNTIME_LOCK = threading.Lock()
 _RUNTIME_STARTED = False
@@ -94,6 +95,7 @@ def start_runtime_services() -> bool:
             _ensure_vision_worker()
             ensure_voice_delivery_worker()
             run_if_needed()
+            llm_client.register_llm_used_hook(trigger_pending_llm_summaries_async)
             if config.DISCORD_BOT_TOKEN:
                 _init_last_message_id()
             notification_enabled = check_notification_config()
@@ -114,6 +116,7 @@ def stop_runtime_services() -> bool:
     with _RUNTIME_LOCK:
         if not _RUNTIME_STARTED:
             return False
+        speech_service.shutdown()
         stop_scheduler()
         _RUNTIME_STARTED = False
         return True
