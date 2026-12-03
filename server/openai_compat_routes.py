@@ -43,7 +43,14 @@ openai_bp = Blueprint("openai", __name__)
 _PROXY_MAX_BYTES = 8 * 1024 * 1024
 _PROXY_ALLOWED_PATH_PREFIXES = ("/voice/", "/song/")
 _AUDIO_HTTP_SESSION = req.Session()
+_ORIG_REQ_GET = req.get
 _FFMPEG_PATH: str | None = None
+
+
+def _http_get(url: str, **kwargs):
+    if req.get is not _ORIG_REQ_GET:
+        return req.get(url, **kwargs)
+    return _AUDIO_HTTP_SESSION.get(url, **kwargs)
 
 
 def _resolve_ffmpeg() -> str | None:
@@ -274,7 +281,7 @@ def audio_proxy_mp3():
         wav_bytes = _read_local_voice_wav(src)
         if wav_bytes is None:
             # stream + size cap（SSRF 後の大容量 DoS も抑制）
-            with _AUDIO_HTTP_SESSION.get(src, timeout=15, stream=True) as wav_response:
+            with _http_get(src, timeout=15, stream=True) as wav_response:
                 wav_response.raise_for_status()
                 content_length = wav_response.headers.get("Content-Length")
                 if content_length is not None:
@@ -570,7 +577,7 @@ def text_to_speech():
 
         wav_data = _read_local_voice_wav(result["source_url"])
         if wav_data is None:
-            wav_data = _AUDIO_HTTP_SESSION.get(result["source_url"], timeout=10).content
+            wav_data = _http_get(result["source_url"], timeout=10).content
 
         if response_format in {"wav", "pcm"}:
             return Response(wav_data, mimetype="audio/wav")
